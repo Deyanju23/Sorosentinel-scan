@@ -4,6 +4,8 @@ All notable changes to this repository. Versions follow [Semantic Versioning](ht
 
 ## [Unreleased]
 
+- `feat(scan-cli)`: `--output <path>` writes the report atomically; a failed scan or write leaves no partial file.
+- `feat(scan-cli)`: `--version` prints the crate version and `ruleset_version`.
 - `fix(scan-core)`: the `deviating_functions` fact of `S-SEP41-DEVIATION` stays
   within the schema's 512-character limit. A declared signature with many
   inputs could push it to several thousand, which made the report invalid. A
