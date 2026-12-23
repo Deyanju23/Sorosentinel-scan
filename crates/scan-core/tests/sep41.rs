@@ -7,13 +7,15 @@ mod common;
 use common::module;
 use scan_core::{KnownBadHashes, ScanReport, scan};
 
+const SPEC: &str = "contractspecv0";
+
+/// Fixtures here carry only contractspecv0, so the environment meta section is
+/// absent and disclosed alongside the always-reported entries.
 fn not_checked_without_env_meta() -> Vec<&'static str> {
     let mut expected = scan_core::report::NOT_CHECKED.to_vec();
     expected.push("NC-ENVMETA-ABSENT");
     expected
 }
-
-const SPEC: &str = "contractspecv0";
 
 fn u32_bytes(n: u32, out: &mut Vec<u8>) {
     out.extend(n.to_be_bytes());
