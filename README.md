@@ -129,6 +129,7 @@ cargo run -p scan-cli -- path/to/contract.wasm
 cargo run -p scan-cli -- path/to/contract.wasm                 # ScanReport JSON
 cargo run -p scan-cli -- path/to/contract.wasm --format sarif  # the same report as SARIF 2.1.0
 cargo run -p scan-cli -- path/to/contract.wasm --pretty        # either format, indented for reading
+cargo run -p scan-cli -- path/to/contract.wasm --output report.json  # written whole or not at all
 ```
 
 JSON is the default. It is the complete record, and it is what Intel reads.
@@ -158,7 +159,7 @@ changes:
 
 | Exit | Meaning |
 |---|---|
-| `0` | Report printed. With `--fail-on-indicator`, the report lists no indicators |
+| `0` | Report printed, or written to `--output`. With `--fail-on-indicator`, the report lists no indicators |
 | `1` | Scan error: `{"error": "<code>"}` on stderr, nothing on stdout |
 | `2` | Usage error |
 | `3` | `--fail-on-indicator` was given and the report lists at least one indicator |

@@ -1,22 +1,23 @@
-//! `sorosentinel-scan <file.wasm | -> [--known-bad-hashes <file>] [--format json|sarif] [--pretty] [--fail-on-indicator]`
+//! `sorosentinel-scan <file.wasm | -> [--known-bad-hashes <file>] [--format json|sarif] [--pretty] [--output <path>] [--fail-on-indicator]`
 //!
 //! Prints a ScanReport as JSON on stdout, or the same report as SARIF 2.1.0 with
-//! `--format sarif`. Output is one compact line by default; `--pretty` indents
-//! it by two spaces for reading, with the same parsed value. On failure prints
-//! {"error": "<code>"} on stderr and exits 1 (Intel treats any error as
-//! unanalyzable); usage errors exit 2. With `--fail-on-indicator` the report is
-//! still printed, and the exit status is 3 when it lists at least one
-//! indicator. No network access: Intel supplies the bytes.
+//! `--format sarif`; `--output <path>` writes it to a file instead. Output is
+//! one compact line by default; `--pretty` indents it by two spaces for reading,
+//! with the same parsed value. On failure prints {"error": "<code>"} on stderr
+//! and exits 1 (Intel treats any error as unanalyzable); usage errors exit 2.
+//! With `--fail-on-indicator` a report that lists at least one indicator exits
+//! 3. No network access: Intel supplies the bytes.
 #![forbid(unsafe_code)]
 
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use scan_core::limits::{MAX_KNOWN_BAD_HASHES, MAX_MODULE_BYTES};
-use scan_core::{KnownBadHashes, ScanError, scan, to_sarif};
+use scan_core::{KnownBadHashes, RULESET_VERSION, ScanError, scan, to_sarif};
 
-const USAGE: &str = "usage: sorosentinel-scan <file.wasm | -> [--known-bad-hashes <file>] [--format json|sarif] [--pretty] [--fail-on-indicator]";
+const USAGE: &str = "usage: sorosentinel-scan <file.wasm | -> [--known-bad-hashes <file>] [--format json|sarif] [--pretty] [--output <path>] [--fail-on-indicator] | --version";
 
 /// Printed on stdout for `--help` or `-h` given alone. Describes flags and exit
 /// statuses only; it says nothing about any module.
@@ -25,12 +26,15 @@ Options:
   --format json|sarif        Output format (default: json)
   --known-bad-hashes <file>  File of SHA-256 hashes, one per line
   --pretty                   Indent the output by two spaces (default: one line)
+  --output <path>            Write the report to a file instead of stdout; a failed
+                             scan or write leaves no partial file
   --fail-on-indicator        Exit 3 when the report lists at least one indicator;
-                             the report is still printed on stdout
+                             the report is still printed or written
   -h, --help                 Print this help
+  --version                  Print the crate version and ruleset_version
 
 Exit status:
-  0  Report printed (with --fail-on-indicator: the report lists no indicators)
+  0  Report printed or written (with --fail-on-indicator: the report lists no indicators)
   1  Scan error; {\"error\": \"<code>\"} on stderr, nothing on stdout
   2  Usage error
   3  --fail-on-indicator was given and the report lists at least one indicator";
@@ -53,6 +57,7 @@ struct Options {
     format: Format,
     /// Two-space indented output for people; the default stays one line for pipes.
     pretty: bool,
+    output: Option<String>,
     /// Opt-in CI gating. Off by default, so the default exit status is unchanged.
     fail_on_indicator: bool,
 }
@@ -66,6 +71,7 @@ fn parse(args: &[String]) -> Result<Options, ()> {
     let mut hashes: Option<&str> = None;
     let mut format: Option<Format> = None;
     let mut pretty = false;
+    let mut output: Option<&str> = None;
     let mut fail_on_indicator = false;
     let mut i = 0;
     while i < args.len() {
@@ -75,6 +81,18 @@ fn parse(args: &[String]) -> Result<Options, ()> {
                     return Err(());
                 }
                 hashes = Some(args.get(i + 1).ok_or(())?);
+                i += 2;
+            }
+            "--output" => {
+                if output.is_some() {
+                    return Err(());
+                }
+                let value = args.get(i + 1).ok_or(())?;
+                // A flag or `-` here is a mistake, not a file name.
+                if value.starts_with('-') {
+                    return Err(());
+                }
+                output = Some(value);
                 i += 2;
             }
             "--format" => {
@@ -118,6 +136,7 @@ fn parse(args: &[String]) -> Result<Options, ()> {
         hashes: hashes.map(str::to_owned),
         format: format.unwrap_or(Format::Json),
         pretty,
+        output: output.map(str::to_owned),
         fail_on_indicator,
     })
 }
@@ -130,6 +149,13 @@ fn wants_help(args: &[String]) -> bool {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args == ["--version"] {
+        println!(
+            "sorosentinel-scan {} (ruleset_version {RULESET_VERSION})",
+            env!("CARGO_PKG_VERSION")
+        );
+        return ExitCode::SUCCESS;
+    }
     if wants_help(&args) {
         println!("{USAGE}\n\n{HELP}");
         return ExitCode::SUCCESS;
@@ -141,17 +167,18 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match run(&options) {
-        Ok((output, indicators_present)) => {
-            // The report is printed either way, so `not_checked` always reaches
-            // the consumer; the flag changes only the exit status.
-            println!("{output}");
-            if options.fail_on_indicator && indicators_present {
-                ExitCode::from(EXIT_INDICATORS_PRESENT)
-            } else {
-                ExitCode::SUCCESS
-            }
+    // The report is delivered either way, so `not_checked` always reaches the
+    // consumer; `--fail-on-indicator` changes only the exit status.
+    let result = run(&options).and_then(|(report, indicators_present)| {
+        match &options.output {
+            None => println!("{report}"),
+            Some(path) => write_atomically(Path::new(path), &report)?,
         }
+        Ok(indicators_present)
+    });
+    match result {
+        Ok(true) if options.fail_on_indicator => ExitCode::from(EXIT_INDICATORS_PRESENT),
+        Ok(_) => ExitCode::SUCCESS,
         Err(code) => {
             eprintln!("{}", serde_json::json!({ "error": code }));
             ExitCode::FAILURE
@@ -194,6 +221,25 @@ fn run(options: &Options) -> Result<(String, bool), &'static str> {
     };
     let output = rendered.map_err(|_| "serialize_failed")?;
     Ok((output, !report.indicators.is_empty()))
+}
+
+/// Writes `report` to a sibling temporary file and renames it over `path`, so
+/// `path` is either untouched or complete.
+fn write_atomically(path: &Path, report: &str) -> Result<(), &'static str> {
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(format!(".{}.tmp", std::process::id()));
+    let temporary = PathBuf::from(temporary);
+    // `create_new` never follows or overwrites something already at that name.
+    let mut file = File::create_new(&temporary).map_err(|_| "unwritable_output")?;
+    let written = writeln!(file, "{report}").and_then(|()| file.sync_all());
+    drop(file);
+    written
+        .and_then(|()| std::fs::rename(&temporary, path))
+        .map_err(|_| {
+            // Best effort: the failure being reported matters more.
+            let _ = std::fs::remove_file(&temporary);
+            "unwritable_output"
+        })
 }
 
 /// Reads at most `cap` bytes; more than that is an error, never a truncated scan.

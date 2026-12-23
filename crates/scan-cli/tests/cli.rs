@@ -398,6 +398,91 @@ fn test_cli_symlink_handling() {
     assert_eq!(stderr.trim(), r#"{"error":"unreadable_input"}"#);
 }
 
+#[test]
+fn test_cli_version_output() {
+    let (code, stdout, stderr) = run(&["--version"], None);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(
+        stdout,
+        format!(
+            "sorosentinel-scan {} (ruleset_version {})\n",
+            env!("CARGO_PKG_VERSION"),
+            scan_core::RULESET_VERSION
+        )
+    );
+}
+
+#[test]
+fn test_cli_output_file_on_success_and_error() {
+    let dir = scratch_dir().join("output");
+    std::fs::create_dir_all(&dir).expect("output dir");
+    let good = fixture("output-good.wasm", EMPTY_MODULE);
+    let bad = fixture("output-bad.wasm", NOT_WASM);
+    let (good, bad) = (good.to_str().unwrap(), bad.to_str().unwrap());
+
+    for format in ["json", "sarif"] {
+        let path = dir.join(format!("report.{format}"));
+        let target = path.to_str().unwrap();
+        let args = [good, "--format", format, "--output", target];
+        let (code, stdout, stderr) = run(&args, None);
+        assert_eq!((code, stdout.as_str()), (0, ""), "{stderr}");
+        let written = std::fs::read_to_string(&path).expect("report written");
+        serde_json::from_str::<serde_json::Value>(&written).expect("complete JSON");
+
+        // A failed scan leaves an existing report alone and creates no new one.
+        let (code, _, _) = run(&[bad, "--output", target], None);
+        assert_eq!(code, 1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), written);
+    }
+    // The gate changes the exit status, not where the report goes.
+    let gated = dir.join("gated.json");
+    let args = [
+        good,
+        "--output",
+        gated.to_str().unwrap(),
+        "--fail-on-indicator",
+    ];
+    let (code, stdout, stderr) = run(&args, None);
+    assert_eq!((code, stdout.as_str()), (3, ""), "{stderr}");
+    assert!(gated.exists());
+
+    let missing = dir.join("never.json");
+    let (code, _, _) = run(&[bad, "--output", missing.to_str().unwrap()], None);
+    assert_eq!(code, 1);
+    assert!(!missing.exists());
+
+    // A directory as the target fails at the rename and leaves no temporary.
+    let taken = dir.join("taken");
+    std::fs::create_dir_all(&taken).expect("taken dir");
+    let (code, _, stderr) = run(&[good, "--output", taken.to_str().unwrap()], None);
+    assert_eq!(code, 1);
+    assert_eq!(stderr.trim(), r#"{"error":"unwritable_output"}"#);
+    let leftovers = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter(|e| e.as_ref().unwrap().path().extension() == Some("tmp".as_ref()))
+        .count();
+    assert_eq!(leftovers, 0);
+}
+
+/// The artifact URI is the module's hash, so nothing in a caller's path can
+/// reach the SARIF log.
+#[test]
+fn sarif_artifact_uri_ignores_spaces_dot_segments_and_unicode_in_the_path() {
+    let nested = scratch_dir().join("sarif paths").join("a b");
+    std::fs::create_dir_all(&nested).expect("nested dir");
+    std::fs::write(nested.join("módule ü.wasm"), EMPTY_MODULE).expect("write fixture");
+    let awkward = nested.join("..").join("a b").join("módule ü.wasm");
+
+    let log = stdout_json(&[awkward.to_str().unwrap(), "--format", "sarif"]);
+    let uri = log["runs"][0]["artifacts"][0]["location"]["uri"]
+        .as_str()
+        .expect("uri");
+    let hash = log["runs"][0]["artifacts"][0]["hashes"]["sha-256"]
+        .as_str()
+        .expect("hash");
+    assert_eq!(uri, format!("{hash}.wasm"));
+}
+
 /// An empty, readable spec suppresses S-NO-SPEC without claiming a token API.
 /// The six not_checked disclosures must remain even when no indicator fires.
 const ZERO_INDICATOR_MODULE: &[u8] = b"\0asm\x01\0\0\0\0\x0f\x0econtractspecv0";
